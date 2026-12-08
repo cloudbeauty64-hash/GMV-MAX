@@ -513,6 +513,11 @@ window.fbSync = (function() {
       writeQueue = p.catch(function () {});
       return p;
     },
+    // [v6.17] Diagnosa: baca isi server apa adanya (untuk "🩺 Cek Penyimpanan")
+    readServer: function(cfg) {
+      if (!db) return Promise.reject(new Error('Belum terhubung ke Firebase'));
+      return db.ref(roomPath(cfg) + '/data').once('value').then(function (sn) { return sn.val(); });
+    },
     disconnect: function() {
       try { if (ref) ref.off(); if (app) app.delete(); } catch (e) {}
       app = null; db = null; ref = null; lastSent = {}; sentRoom = null; maxSrv = 0; pending = {};
@@ -735,6 +740,7 @@ function PlatformBadge({ platform, size }) {
   const sz = size === 'sm' ? 'text-[9px] px-1.5 py-0' : 'text-[10px] px-1.5 py-0.5';
   return React.createElement('span', { className: 'rounded-full font-semibold ' + sz, style: { color: m.color, backgroundColor: m.bg },}, m.short);
 }
+const APP_BUILD = 'v6.18 · 03-12-2026';
 const EMPTY_DATA = { stores: DEFAULT_STORES, hosts: [], daily: [], products: [], lives: [], campaigns: [], marketing: [], targets: [], schedules: [], liveProofs: [], stocks: [], tikProducts: {}, gmvSources: [], users: null, stockAllocations: [], withdrawals: [], officePayments: [], liveSessions: [], returns: [], adBudgets: [], adProofs: [], gmvLiveSessions: [], liveSettings: [] };
 
 /* ── HELPERS ── */
@@ -2661,6 +2667,24 @@ window.App = function App() {
   const [currentUser, setCurrentUser] = _react.useState.call(void 0, null);
   const [showUserMgmt, setShowUserMgmt] = _react.useState.call(void 0, false);
   const [showSync, setShowSync] = _react.useState.call(void 0, false);
+  const [diag, setDiag] = _react.useState.call(void 0, null);
+  async function runDiag() {
+    setDiag({ busy: true });
+    const arr = v => !v ? [] : Array.isArray(v) ? v.filter(Boolean) : Object.keys(v).map(k => v[k]).filter(Boolean);
+    const mem = dataRef.current || {};
+    let loc = null, srv = null, locErr = '', srvErr = '';
+    try { const r = await window.storage.get(STORAGE_KEY); loc = r && r.value ? JSON.parse(r.value) : null; if (!loc) locErr = 'kosong'; } catch (e) { locErr = String((e && e.message) || e); }
+    if (fbConfig && fbConfig.apiKey) { try { srv = await window.fbSync.readServer(fbConfig); } catch (e) { srvErr = String((e && e.message) || e); } } else srvErr = 'Firebase tidak dipakai';
+    const keys = ['daily', 'gmvSources', 'marketing', 'adBudgets', 'adProofs', 'lives', 'hosts', 'liveProofs', 'products', 'targets', 'schedules'];
+    const rows = keys.map(k => {
+      const m = arr(mem[k]), l = arr(loc && loc[k]), v = arr(srv && srv[k]);
+      const ids = x => new Set(x.map(i => i.id));
+      const sl = ids(l), sv = ids(v);
+      return { k, m: m.length, l: loc ? l.length : null, v: srv ? v.length : null,
+        notLocal: m.filter(i => !sl.has(i.id)).length, notServer: srv ? m.filter(i => !sv.has(i.id)).length : null };
+    });
+    setDiag({ at: new Date(), rows, locErr, srvErr, ver: APP_BUILD, ua: navigator.userAgent.slice(0, 80) });
+  }
   const [lastSyncAt, setLastSyncAt] = _react.useState.call(void 0, null);
   const [syncMsg, setSyncMsg] = _react.useState.call(void 0, '');
   const [fbConfig, setFbConfig] = _react.useState.call(void 0, () => window.fbSync.getConfig());
@@ -3472,7 +3496,10 @@ window.App = function App() {
             allDaily: effDaily, adBudgets: data.adBudgets || [], adProofs: data.adProofs || [], canEdit: canEdit(),
             onSaveBudgets: items => { if (!canEdit()) return; persist(d => { const map = {}; (d.adBudgets || []).forEach(b => { map[b.id] = b; }); items.forEach(it => { const id = it.id || ('ab_' + String(it.storeId).replace(/[^a-zA-Z0-9_-]+/g, '_') + '_' + it.ym); map[id] = { ...it, id, budgetPerDay: Number(it.budgetPerDay) || 0 }; }); return { ...d, adBudgets: Object.values(map) }; }); addAuditLog(cu(), 'EDIT', 'Simpan Budget/Hari iklan ' + (items[0] ? items[0].ym : '') + ' (' + items.length + ' grup)'); },
             liveSessions: data.gmvLiveSessions || [], liveSettings: data.liveSettings || [],
-            onImportLiveSessions: (storeId, items) => { if (!canEdit()) return; persist(d => { const map = {}; (d.gmvLiveSessions || []).forEach(x => { map[x.id] = x; }); items.forEach(it => { const key = it.roomId || (it.startAt + '_' + it.name); const id = 'gls_' + String(storeId).replace(/[^a-zA-Z0-9_-]+/g, '_') + '_' + String(key).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80); map[id] = { ...(map[id] || {}), ...it, id, storeId }; }); return { ...d, gmvLiveSessions: Object.values(map) }; }); addAuditLog(cu(), 'IMPORT', 'Import ' + items.length + ' sesi LIVE GMV Max'); },
+            onImportLiveSessions: (storeId, items) => { if (!canEdit()) return; persist(d => { const map = {}; (d.gmvLiveSessions || []).forEach(x => { map[x.id] = x; });
+              // [v6.18] Kampanye sama (ID campaign sama) yang periodenya bertumpuk dengan data baru, tapi dari upload lain (mis. rekap 01–02 lama vs per hari) → diganti, supaya tidak dobel
+              items.filter(it => it.kind === 'campaign' && it.campaignId).forEach(it => { Object.keys(map).forEach(k => { const x = map[k]; if (x.storeId === storeId && x.kind === 'campaign' && String(x.campaignId) === String(it.campaignId) && x.roomId !== it.roomId && x.date <= (it.dateEnd || it.date) && (x.dateEnd || x.date) >= it.date) delete map[k]; }); });
+              items.forEach(it => { const key = it.roomId || (it.startAt + '_' + it.name); const id = 'gls_' + String(storeId).replace(/[^a-zA-Z0-9_-]+/g, '_') + '_' + String(key).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80); map[id] = { ...(map[id] || {}), ...it, id, storeId }; }); return { ...d, gmvLiveSessions: Object.values(map) }; }); addAuditLog(cu(), 'IMPORT', 'Import ' + items.length + ' sesi LIVE GMV Max'); },
             onDeleteLiveSession: id => { if (!canDelete()) { alert('Hanya Admin yang bisa menghapus data.'); return; } ask('Hapus sesi LIVE ini?', () => { persist(d => ({ ...d, gmvLiveSessions: (d.gmvLiveSessions || []).filter(x => x.id !== id) })); addAuditLog(cu(), 'DELETE', 'Hapus sesi LIVE GMV Max'); }); },
             onSetLiveTarget: (storeId, v) => { if (!canEdit()) return; persist(d => { const l = (d.liveSettings || []).filter(x => x.id !== storeId); return { ...d, liveSettings: [...l, { id: storeId, targetRoi: v }] }; }); },
             onUpdateMarketing: (id, patch) => { if (!canEdit()) return; persist(d => ({ ...d, marketing: d.marketing.map(m => m.id === id ? { ...m, ...(typeof patch === 'function' ? patch(m) : patch) } : m) })); },
@@ -3538,6 +3565,18 @@ window.App = function App() {
                   )
                   , fbError && fbStatus === 'error' && React.createElement('p', { className: "text-[11px] text-zinc-500" ,}, "Dashboard mencoba menyambung ulang otomatis setiap 20 detik dan saat internet kembali. Data tetap aman tersimpan di perangkat ini.")
                   , fbWriteError && React.createElement('div', { className: "rounded-xl px-3 py-2 text-xs bg-rose-950/50 text-rose-300 border border-rose-800" ,}, "🔴 ", fbWriteError)
+                  , React.createElement('div', { className: "bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs text-zinc-400 flex flex-col gap-2" ,}
+                    , React.createElement('div', { className: "flex items-center justify-between gap-2" ,}
+                      , React.createElement('span', null, '🩺 Cek Penyimpanan · versi ', React.createElement('strong', { className: "text-zinc-200" ,}, APP_BUILD))
+                      , React.createElement('button', { onClick: runDiag, disabled: diag && diag.busy, className: "px-2.5 py-1 rounded-lg bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25" ,}, diag && diag.busy ? 'Memeriksa…' : 'Cek Sekarang'))
+                    , React.createElement('p', { className: "text-[11px] text-zinc-500" ,}, 'Membandingkan jumlah data di layar, di penyimpanan browser, dan di server Firebase. Kalau ada angka merah, screenshot tabel ini dan kirim ke yang mengurus dashboard.')
+                    , diag && diag.rows && React.createElement('div', { className: "overflow-x-auto" ,}, React.createElement('table', { className: "w-full text-[11px]" ,}
+                      , React.createElement('thead', null, React.createElement('tr', { className: "text-zinc-500" ,}, ['Data', 'Layar', 'Browser', 'Server', 'Belum di browser', 'Belum di server'].map(h => React.createElement('th', { key: h, className: "text-left px-1 py-0.5 font-medium" ,}, h))))
+                      , React.createElement('tbody', null, diag.rows.map(r => React.createElement('tr', { key: r.k, className: "border-t border-zinc-800" ,}
+                        , React.createElement('td', { className: "px-1 py-0.5 text-zinc-300" ,}, r.k), React.createElement('td', { className: "px-1" ,}, r.m), React.createElement('td', { className: "px-1" ,}, r.l == null ? '—' : r.l), React.createElement('td', { className: "px-1" ,}, r.v == null ? '—' : r.v)
+                        , React.createElement('td', { className: 'px-1 ' + (r.notLocal ? 'text-rose-400 font-bold' : 'text-emerald-400') ,}, r.notLocal)
+                        , React.createElement('td', { className: 'px-1 ' + (r.notServer ? 'text-rose-400 font-bold' : r.notServer == null ? '' : 'text-emerald-400') ,}, r.notServer == null ? '—' : r.notServer))))))
+                    , diag && diag.rows && React.createElement('p', { className: "text-[10px] text-zinc-500" ,}, 'Dicek ', diag.at.toLocaleTimeString('id-ID'), diag.locErr ? ' · browser: ' + diag.locErr : '', diag.srvErr ? ' · server: ' + diag.srvErr : '', ' · ', diag.ua))
                   , (fbConfig && fbConfig.builtin) ? (
                     React.createElement('div', { className: "bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs text-zinc-400 leading-relaxed" ,}
                       , React.createElement('p', null, "✅ Konfigurasi Firebase sudah ", React.createElement('strong', { className: "text-zinc-200",}, "tertanam di file dashboard"), " (room: ", React.createElement('strong', { className: "text-zinc-200",}, fbConfig.room), "). Semua perangkat yang membuka dashboard ini otomatis tersambung — tidak perlu mengisi apa pun.")
@@ -7328,17 +7367,22 @@ function parseLiveCampaignSheet(rows) {
   const hi = rows.findIndex(r => { const h = (r || []).map(norm); return h.includes('nama kampanye') && h.includes('biaya') && h.includes('pendapatan kotor'); });
   if (hi < 0) return null;
   const h = rows[hi].map(norm); const col = n => h.indexOf(n);
+  // [v6.18] Export baru punya kolom tanggal per baris ("Per Hari") → 1 baris = 1 kampanye × 1 hari (angka asli, bukan estimasi)
+  const dayCol = ['per hari', 'tanggal', 'date', 'hari', 'by day'].map(col).find(i => i >= 0);
   const C = { id: col('id campaign'), name: col('nama kampanye'), budget: col('anggaran saat ini'), spend: col('biaya'), rev: col('pendapatan kotor'), roi: col('roi'), orders: col('pesanan sku'), cpo: col('biaya per pesanan'), views: col('tayangan live') };
   const items = []; let skipped = 0;
   for (let i = hi + 1; i < rows.length; i++) {
     const r = rows[i] || []; if (r.every(c => c == null || String(c).trim() === '')) continue;
     const it = { kind: 'campaign', campaignId: C.id >= 0 ? String(r[C.id] || '').trim() : '', name: String(r[C.name] || '').trim() || '(tanpa nama)', campaignBudget: C.budget >= 0 ? lsNum(r[C.budget]) : 0,
       spend: lsNum(r[C.spend]), revenue: lsNum(r[C.rev]), roi: C.roi >= 0 ? lsNum(r[C.roi]) : 0, orders: Math.round(C.orders >= 0 ? lsNum(r[C.orders]) : 0), cpo: C.cpo >= 0 ? lsNum(r[C.cpo]) : 0, views: C.views >= 0 ? lsNum(r[C.views]) : null, durationMin: null, status: '' };
+    if (dayCol != null) { const dd = lrSerialToYmd(r[dayCol]); if (dd) it.day = dd; }
     if (!it.spend && !it.revenue && !it.orders) { skipped++; continue; } // kampanye lama yang tidak jalan di periode ini
     if (!it.roi && it.spend) it.roi = it.revenue / it.spend;
     items.push(it);
   }
-  return { items, skipped, kind: 'campaign' };
+  const perDay = items.length > 0 && items.every(x => x.day);
+  items.sort((a, b) => (a.day || '') < (b.day || '') ? -1 : (a.day || '') > (b.day || '') ? 1 : 0);
+  return { items, skipped, kind: 'campaign', perDay };
 }
 // LIVE per tanggal untuk 1 toko. Prioritas: data kampanye (1 hari = langsung; multi-hari = dibagi
 // proporsional ke biaya Campaign Overview per hari, ditandai estimasi) → sesi LIVE untuk tanggal
@@ -7439,6 +7483,7 @@ function LiveSessionsPanel({ store, sessions, range, targetRoi, onSetTarget, onI
       if (res.kind === 'campaign') {
         const dr = datesFromFileName(file.name) || [offsetDate(todayStr(), 1), offsetDate(todayStr(), 1)];
         if (!res.items.length) { setMsg('⚠️ Semua kampanye di file ini bernilai 0 (tidak jalan di periode ini) — tidak ada yang disimpan.'); return; }
+        if (res.perDay) { const ds = res.items.map(x => x.day); setPend({ items: res.items, fileName: file.name, kind: 'campaign', perDay: true, start: ds[0], end: ds[ds.length - 1], fromName: true, skipped: res.skipped }); return; }
         setPend({ items: res.items, fileName: file.name, kind: 'campaign', start: dr[0], end: dr[1], fromName: !!datesFromFileName(file.name), skipped: res.skipped });
         return;
       }
@@ -7448,6 +7493,12 @@ function LiveSessionsPanel({ store, sessions, range, targetRoi, onSetTarget, onI
     finally { if (fileRef.current) fileRef.current.value = ''; }
   }
   function confirm() {
+    if (pend.kind === 'campaign' && pend.perDay) {
+      const items = pend.items.map(it => ({ ...it, date: it.day, dateEnd: it.day, time: '', startAt: it.day + ' 00:00:00', roomId: 'c' + (it.campaignId || it.name) + '_' + it.day + '_' + it.day }));
+      onImport(store.id, items);
+      setMsg('✅ ' + items.length + ' baris kampanye LIVE per hari (' + fmtDate(pend.start) + (pend.end !== pend.start ? ' – ' + fmtDate(pend.end) : '') + ') tersimpan untuk ' + store.name + ' — angka per tanggal sesuai Excel (bukan estimasi). Data kampanye yang sama dari upload sebelumnya untuk tanggal ini diganti, tidak dobel.' + (pend.skipped ? ' ' + pend.skipped + ' baris bernilai 0 dilewati.' : ''));
+      setPend(null); return;
+    }
     if (pend.kind === 'campaign') {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(pend.start) || !/^\d{4}-\d{2}-\d{2}$/.test(pend.end) || pend.start > pend.end) { setMsg('⚠️ Isi tanggal periode dengan benar.'); return; }
       const items = pend.items.map(it => ({ ...it, date: pend.start, dateEnd: pend.end, time: '', startAt: pend.start + ' 00:00:00', roomId: 'c' + (it.campaignId || it.name) + '_' + pend.start + '_' + pend.end }));
@@ -7472,20 +7523,21 @@ function LiveSessionsPanel({ store, sessions, range, targetRoi, onSetTarget, onI
   const ins = liveInsights(list, tgt);
   const insCls = { good: 'border-emerald-700/60 bg-emerald-950/30 text-emerald-200', bad: 'border-rose-700/60 bg-rose-950/30 text-rose-200', mid: 'border-amber-700/60 bg-amber-950/30 text-amber-200', tip: 'border-violet-700/60 bg-violet-950/30 text-violet-200', info: 'border-zinc-700 bg-zinc-900 text-zinc-300' };
   const insIcon = { good: '✅', bad: '⛔', mid: '⚠️', tip: '💡', info: 'ℹ️' };
-  return React.createElement(Section, { title: '📡 Data Sesi LIVE — GMV Max LIVE · ' + store.name, desc: 'Judul file bebas — dikenali dari kolomnya. (1) Data per sesi: Nama LIVE, Waktu peluncuran, Durasi, Biaya, Biaya per pesanan, Pesanan SKU, Pendapatan kotor, ROI. (2) Data per kampanye: Nama kampanye, Anggaran, Biaya, Pendapatan kotor, ROI, Pesanan SKU (tanggal dari nama file). Disimpan terpisah dari data harian (tidak menambah total biaya akun, karena Campaign overview sudah termasuk LIVE).',
+  return React.createElement(Section, { title: '📡 Data Sesi LIVE — GMV Max LIVE · ' + store.name, desc: 'Judul file bebas — dikenali dari kolomnya. (1) Data per sesi: Nama LIVE, Waktu peluncuran, Durasi, Biaya, Biaya per pesanan, Pesanan SKU, Pendapatan kotor, ROI. (2) Data per kampanye: Nama kampanye, Anggaran, Biaya, Pendapatan kotor, ROI, Pesanan SKU (tanggal dari kolom "Per Hari" bila ada — angka asli per hari; kalau tidak ada, dari nama file). Disimpan terpisah dari data harian (tidak menambah total biaya akun, karena Campaign overview sudah termasuk LIVE).',
       action: canEdit && React.createElement('label', { className: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-lg font-medium bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 cursor-pointer" ,}
         , React.createElement(_lucidereact.Upload, { size: 13,}), 'Upload Data Sesi LIVE'
         , React.createElement('input', { ref: fileRef, type: 'file', accept: '.xlsx,.xls,.csv', 'aria-label': 'Upload data sesi LIVE', className: 'hidden', onChange: e => { const f = e.target.files && e.target.files[0]; if (f) readFile(f); } ,})) ,}
     , pend && React.createElement('div', { className: "bg-zinc-950/60 border border-cyan-500/40 rounded-xl p-3 text-xs flex flex-col gap-2 mb-3" ,}
       , React.createElement('div', { className: "text-zinc-200 font-semibold" ,}, 'Pratinjau: ', pend.fileName, ' → ', store.name, ' (', pend.items.length, pend.kind === 'campaign' ? ' kampanye' : ' sesi', ')')
-      , pend.kind === 'campaign' && React.createElement('div', { className: "flex items-center gap-2 flex-wrap text-zinc-300" ,}
+      , pend.kind === 'campaign' && pend.perDay && React.createElement('div', { className: "text-emerald-300" ,}, '✓ File ini punya kolom tanggal per baris — tiap kampanye disimpan per hari sesuai Excel (', fmtDate(pend.start), pend.end !== pend.start ? ' – ' + fmtDate(pend.end) : '', '), bukan estimasi.', pend.skipped ? ' ' + pend.skipped + ' baris bernilai 0 dilewati.' : '')
+      , pend.kind === 'campaign' && !pend.perDay && React.createElement('div', { className: "flex items-center gap-2 flex-wrap text-zinc-300" ,}
         , 'Data per KAMPANYE untuk periode:'
         , React.createElement('input', { type: 'date', value: pend.start, 'aria-label': 'Periode mulai', onChange: e => setPend(p => ({ ...p, start: e.target.value })), className: "bg-zinc-950 border border-zinc-700 rounded px-2 py-1" ,})
         , 's/d'
         , React.createElement('input', { type: 'date', value: pend.end, 'aria-label': 'Periode akhir', onChange: e => setPend(p => ({ ...p, end: e.target.value })), className: "bg-zinc-950 border border-zinc-700 rounded px-2 py-1" ,})
         , React.createElement('span', { className: pend.fromName ? 'text-emerald-400' : 'text-amber-300' ,}, pend.fromName ? '(dibaca dari nama file)' : '(tanggal tidak ada di nama file — periksa!)')
         , pend.start !== pend.end && React.createElement('span', { className: "text-amber-300" ,}, '⚠ multi-hari: per tanggal = estimasi'))
-      , pend.kind === 'campaign' ? pend.items.map((it, i) => React.createElement('div', { key: i, className: "text-zinc-400" ,}, it.name, ' · anggaran ', rp(it.campaignBudget), ' · biaya ', rp(it.spend), ' · ', it.orders, ' pesanan · ', rp(it.revenue), ' · ROI ', (it.roi || 0).toFixed(2))).concat(pend.skipped ? [React.createElement('div', { key: 'sk', className: "text-zinc-600" ,}, pend.skipped, ' kampanye bernilai 0 dilewati')] : [])
+      , pend.kind === 'campaign' ? pend.items.map((it, i) => React.createElement('div', { key: i, className: "text-zinc-400" ,}, it.day ? fmtDate(it.day) + ' · ' : '', it.name, ' · anggaran ', rp(it.campaignBudget), ' · biaya ', rp(it.spend), ' · ', it.orders, ' pesanan · ', rp(it.revenue), ' · ROI ', (it.roi || 0).toFixed(2))).concat(pend.skipped ? [React.createElement('div', { key: 'sk', className: "text-zinc-600" ,}, pend.skipped, ' kampanye bernilai 0 dilewati')] : [])
       : pend.items.map((it, i) => React.createElement('div', { key: i, className: "text-zinc-400" ,}, it.date, ' ', it.time, ' · ', it.name, ' · ', fmtDur(it.durationMin), ' · biaya ', rp(it.spend), ' · ', it.orders, ' pesanan · ', rp(it.revenue), ' · ROI ', (it.roi || 0).toFixed(2), it.status ? ' · ' + it.status : ''))
       , React.createElement('div', { className: "flex gap-2" ,}
         , React.createElement('button', { onClick: confirm, className: "px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-semibold" ,}, '💾 Simpan ', pend.items.length, pend.kind === 'campaign' ? ' Kampanye' : ' Sesi')
